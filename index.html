@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Teacher Bravo</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,sans-serif;background:#161418;color:#f4f1f5;display:flex;flex-direction:column;height:100dvh}
+header{display:flex;gap:8px;align-items:center;padding:10px 12px;border-bottom:1px solid #333}
+header b{flex:1}
+button,select,input{font:inherit;border-radius:10px;border:1px solid #444;background:#26232a;color:inherit;padding:8px 10px}
+#chat{flex:1;overflow-y:auto;padding:12px}
+.m{padding:10px 12px;border-radius:14px;margin:8px 0;max-width:90%;white-space:pre-wrap}
+.t{background:#2b2730}.u{background:#1f4a7a;margin-left:auto}.e{background:#4a2020}.s{color:#aaa;font-size:14px}
+#mic{margin:10px;padding:18px;font-size:18px;background:#c6362f;border:0;font-weight:600}
+#mic.on{background:#2e8b57}#mic:disabled{opacity:.5}
+dialog{background:#1e1b22;color:inherit;border:1px solid #444;border-radius:14px;width:92%}
+dialog input{width:100%}a{color:#8ab4ff}
+</style>
+</head>
+<body>
+<header><b>😠 Teacher Bravo</b>
+<select id="level" aria-label="Nível da bronca"><option value="1">Leve</option><option value="2" selected>Bravo</option><option value="3">Sargento</option></select>
+<button id="errs">Erros</button><button id="cfg" aria-label="Configurações">⚙️</button></header>
+<div id="chat" aria-live="polite"></div>
+<button id="mic">🎤 Tocar para falar</button>
+<dialog id="dlg">
+<p><b>Chave gratuita do Gemini</b><br>Crie em <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> e cole aqui. Ela fica salva só neste aparelho.</p>
+<input id="key" type="password" autocomplete="off" placeholder="Cole a chave">
+<p class="s">No plano gratuito, o Google pode usar o que você envia para melhorar os produtos dele. Não fale dados sigilosos.</p>
+<button id="save">Salvar</button>
+</dialog>
+<script>
+const $=id=>document.getElementById(id);
+const MODELS=['gemini-3.8-flash','gemini-3.5-flash-lite','gemini-3.1-flash-lite'];
+const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}};
+const store=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch{}};
+let key=load('key',''),errors=load('errors',[]),history=[],rec,chunks=[];
+
+function add(text,cls){const d=document.createElement('div');d.className='m '+cls;d.textContent=text;$('chat').append(d);$('chat').scrollTop=1e9;return d}
+function speak(text,lang='en-US'){
+  if(!window.speechSynthesis)return;
+  speechSynthesis.cancel();
+  const u=new SpeechSynthesisUtterance(text),l=+$('level').value;
+  u.lang=lang;u.rate=l===3?1.15:1;u.pitch=l===1?1:0.8;
+  speechSynthesis.speak(u);
+}
+function system(){
+  const tone={1:'gently grumpy and funny',2:'angry and dramatic, scolding the student with humor',3:'a shouting drill sergeant, very strict'}[$('level').value];
+  return `You are an English conversation teacher for a Brazilian adult who wants to become fluent. Personality: ${tone}. Never use profanity, slurs or insults about the person; complain about the mistake only.
+Listen to the AUDIO itself. Report what was actually said, without silently fixing it. Flag only pronunciation or grammar errors you clearly hear; if unsure, do not flag. If there are errors, scold and ask the student to repeat the corrected sentence. If correct, grudgingly praise and continue the conversation with a short question. If the audio is silent or unintelligible, say so and ask to repeat.
+Reply ONLY with JSON: {"heard":"transcript","reply":"short spoken answer in simple English","explanation":"explicação curta em português, vazia se não houve erro","errors":[{"word":"","tip":"como pronunciar ou corrigir, em português"}]}`;
+}
+async function toWav(blob){
+  const ctx=new AudioContext();
+  const buf=await ctx.decodeAudioData(await blob.arrayBuffer());ctx.close();
+  const off=new OfflineAudioContext(1,Math.ceil(buf.duration*16000),16000);
+  const src=off.createBufferSource();src.buffer=buf;src.connect(off.destination);src.start();
+  const pcm=(await off.startRendering()).getChannelData(0);
+  const v=new DataView(new ArrayBuffer(44+pcm.length*2));
+  const s=(o,t)=>[...t].forEach((c,i)=>v.setUint8(o+i,c.charCodeAt(0)));
+  s(0,'RIFF');v.setUint32(4,36+pcm.length*2,true);s(8,'WAVEfmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);
+  v.setUint32(24,16000,true);v.setUint32(28,32000,true);v.setUint16(32,2,true);v.setUint16(34,16,true);s(36,'data');v.setUint32(40,pcm.length*2,true);
+  pcm.forEach((x,i)=>v.setInt16(44+i*2,Math.max(-1,Math.min(1,x))*32767,true));
+  const bytes=new Uint8Array(v.buffer);let bin='';
+  for(let i=0;i<bytes.length;i+=8192)bin+=String.fromCharCode(...bytes.subarray(i,i+8192));
+  return btoa(bin);
+}
+async function ask(audio){
+  const turn={role:'user',parts:[{inlineData:{mimeType:'audio/wav',data:audio}}]};
+  let last;
+  for(const m of MODELS){
+    const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`,{method:'POST',
+      headers:{'Content-Type':'application/json','x-goog-api-key':key},
+      body:JSON.stringify({systemInstruction:{parts:[{text:system()}]},contents:[...history,turn],generationConfig:{responseMimeType:'application/json'}})});
+    const j=await r.json().catch(()=>({}));
+    if(!r.ok){last=`${r.status}: ${j.error?.message||'erro'}`;if([404,429,500,503].includes(r.status))continue;break}
+    const out=JSON.parse(j.candidates[0].content.parts.map(p=>p.text||'').join(''));
+    history.push({role:'user',parts:[{text:out.heard||'(inaudível)'}]},{role:'model',parts:[{text:JSON.stringify(out)}]});
+    history=history.slice(-12);
+    return out;
+  }
+  throw new Error(last);
+}
+async function send(){
+  const wait=add('Ouvindo você...','s');
+  try{
+    const out=await ask(await toWav(new Blob(chunks,{type:rec.mimeType})));
+    wait.remove();
+    add(out.heard||'...','u');add(out.reply,'t');
+    const list=out.errors||[];
+    if(list.length||out.explanation){
+      add([out.explanation,...list.map(e=>`• ${e.word}: ${e.tip}`)].filter(Boolean).join('\n'),'e');
+      errors=[...list,...errors].slice(0,100);store('errors',errors);
+    }
+    speak(out.reply);
+  }catch(e){wait.textContent='Não funcionou ('+e.message+'). Confira a chave e a internet, ou espere um minuto se passou do limite grátis.'}
+  $('mic').disabled=false;
+}
+$('mic').onclick=async()=>{
+  if(!key)return $('dlg').showModal();
+  if(rec?.state==='recording'){rec.stop();return}
+  speechSynthesis?.cancel();
+  let stream;
+  try{stream=await navigator.mediaDevices.getUserMedia({audio:true})}
+  catch{return add('Libere o microfone para este site e abra por um endereço https.','s')}
+  chunks=[];rec=new MediaRecorder(stream);
+  rec.ondataavailable=e=>chunks.push(e.data);
+  const timer=setTimeout(()=>rec.state==='recording'&&rec.stop(),60000);
+  rec.onstop=()=>{clearTimeout(timer);stream.getTracks().forEach(t=>t.stop());$('mic').classList.remove('on');$('mic').textContent='🎤 Tocar para falar';$('mic').disabled=true;send()};
+  rec.start();$('mic').classList.add('on');$('mic').textContent='⏹ Tocar para enviar';
+};
+$('errs').onclick=()=>{
+  if(!errors.length)return add('Nenhum erro salvo ainda.','s');
+  add('Últimos erros:\n'+errors.slice(0,15).map(e=>`• ${e.word}: ${e.tip}`).join('\n'),'e');
+};
+$('cfg').onclick=()=>{$('key').value=key;$('dlg').showModal()};
+$('save').onclick=()=>{key=$('key').value.trim();store('key',key);$('dlg').close()};
+add('Toque no botão e diga algo em inglês. Ex.: "Hello teacher, today I want to practice."','s');
+if(!key)$('dlg').showModal();
+</script>
+</body>
+</html>
